@@ -49,5 +49,29 @@
     "output_tokens": 26538,
     "llm_seconds": 215.9,
     "cost_usd": 0.1045
+  },
+  "global": {
+    "communities": 14,
+    "sizes": [
+      111,
+      78,
+      66,
+      54,
+      52,
+      51,
+      48,
+      48,
+      40,
+      25,
+      21,
+      19,
+      16,
+      4
+    ],
+    "calls": 14,
+    "input_tokens": 16406,
+    "output_tokens": 6223,
+    "llm_seconds": 37.0,
+    "cost_usd": 0.0205
   }
 }
