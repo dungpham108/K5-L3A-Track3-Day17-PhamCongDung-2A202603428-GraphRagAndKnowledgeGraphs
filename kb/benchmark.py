@@ -24,7 +24,7 @@ ABSTAIN = "the documentation does not cover this"
 
 
 def _systems() -> dict:
-    from . import agentic_rag, compile_wiki, flat_rag, graph_rag
+    from . import agentic_rag, compile_wiki, flat_rag, graph_global, graph_rag
     return {
         "closed_book": flat_rag.closed_book,
         "flat": flat_rag.answer,
@@ -32,11 +32,12 @@ def _systems() -> dict:
         "wiki": compile_wiki.answer,
         "graph": graph_rag.answer,
         "hybrid": lambda q: graph_rag.answer(q, hybrid=True),
+        "global": graph_global.answer,          # bonus: community summaries (run with --systems global)
     }
 
 
 def load_questions() -> list[dict]:
-    return json.loads((config.DATA / "questions.json").read_text())
+    return json.loads((config.DATA / "questions.json").read_text(encoding="utf-8"))
 
 
 # --------------------------------------------------------------------------- metrics
@@ -121,10 +122,10 @@ def run(systems: list[str], ids: list[str] | None = None) -> None:
     questions = [q for q in load_questions() if not ids or q["id"] in ids]
     done = set()
     if RESULTS.exists():
-        done = {(r["system"], r["id"]) for r in map(json.loads, RESULTS.read_text().splitlines())}
+        done = {(r["system"], r["id"]) for r in map(json.loads, RESULTS.read_text(encoding="utf-8").splitlines())}
     jobs = [(s, q) for s in systems for q in questions if (s, q["id"]) not in done]
     print(f"{len(jobs)} runs to do ({len(done)} already in {RESULTS.name}), {config.WORKERS} workers")
-    with RESULTS.open("a") as f:
+    with RESULTS.open("a", encoding="utf-8") as f:
         for i, row in enumerate(llm.imap(lambda job: run_one(job[0], table[job[0]], job[1]), jobs), 1):
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             f.flush()
@@ -166,12 +167,12 @@ def _price_line(rows) -> str:
 def report() -> str:
     if not RESULTS.exists():
         raise SystemExit("no results yet: run `python -m kb.benchmark` first")
-    rows = [json.loads(line) for line in RESULTS.read_text().splitlines()]
+    rows = [json.loads(line) for line in RESULTS.read_text(encoding="utf-8").splitlines()]
     latest = {(r["system"], r["id"]): r for r in rows}          # last run wins
     by_sys = defaultdict(list)
     for r in latest.values():
         by_sys[r["system"]].append(r)
-    order = [s for s in ["closed_book", "flat", "agentic", "wiki", "graph", "hybrid"] if s in by_sys]
+    order = [s for s in ["closed_book", "flat", "agentic", "wiki", "graph", "hybrid", "global"] if s in by_sys]
     types = sorted({r["type"] for r in latest.values()})
     lines = ["# Benchmark results", "",
              f"{len({r['id'] for r in latest.values()})} questions · generator = MODEL_STRONG "
@@ -193,7 +194,7 @@ def report() -> str:
         lines.append(f"| {t} (n={n}) | " + " | ".join(cells) + " |")
     costs_path = config.OUT / "index_costs.json"
     if costs_path.exists():
-        costs = json.loads(costs_path.read_text())
+        costs = json.loads(costs_path.read_text(encoding="utf-8"))
         lines += ["", "## One-off indexing cost", "", "| index | LLM calls | tokens in / out | LLM time (s) | cost (USD) |",
                   "|---|---|---|---|---|"]
         for name, c in costs.items():
@@ -207,7 +208,7 @@ def report() -> str:
               "indexing cost is priced when the index is built. "
               "Latency = max(wall time, recorded LLM time): cache hits replay the original call latency."]
     text = "\n".join(lines) + "\n"
-    REPORT.write_text(text)
+    REPORT.write_text(text, encoding="utf-8")
     return text
 
 
