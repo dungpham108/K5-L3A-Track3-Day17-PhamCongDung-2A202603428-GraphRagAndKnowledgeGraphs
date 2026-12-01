@@ -45,8 +45,79 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    title = page["title"]
+    path: list[tuple[int, str]] = []          # heading stack below the H1: [(level, text), ...]
+    body: list[str] = []
+    out: list[dict] = []
+
+    def flush() -> None:
+        breadcrumb = " > ".join([title] + [t for _, t in path])
+        for piece in _split_body(body, max_chars):
+            out.append(_chunk(page, len(out), breadcrumb, f"{breadcrumb}\n\n{piece}"))
+
+    in_code = False
+    for line in page["markdown"].splitlines():
+        if _FENCE.match(line.strip()):
+            in_code = not in_code
+        m = None if in_code else _HEADING.match(line)
+        if m:
+            flush()
+            body = []
+            level, text = len(m.group(1)), m.group(2).strip()
+            path = [(lv, t) for lv, t in path if lv < level]
+            if level > 1:                     # the H1 is the page title: never part of the path
+                path.append((level, text))
+            continue
+        body.append(line)
+    flush()
+    return out
+
+
+def _split_body(lines: list[str], max_chars: int) -> list[str]:
+    """Section body -> pieces of at most ~max_chars, cut only on blank lines outside code fences.
+
+    Blocks (paragraphs, lists, whole code fences) are kept intact; a single block longer than
+    max_chars becomes its own piece rather than being cut mid-way. Empty bodies give no piece."""
+    blocks, cur, in_code = [], [], False
+    for line in lines:
+        if _FENCE.match(line.strip()):
+            in_code = not in_code
+        if not line.strip() and not in_code:
+            if cur:
+                blocks.append("\n".join(cur))
+                cur = []
+            continue
+        cur.append(line)
+    if cur:
+        blocks.append("\n".join(cur))
+
+    # An oversized prose block (e.g. a long table) is cut on line boundaries; a code fence is not.
+    split_blocks = []
+    for block in blocks:
+        if len(block) <= max_chars or block.lstrip().startswith("```"):
+            split_blocks.append(block)
+            continue
+        part = ""
+        for line in block.split("\n"):
+            if part and len(part) + 1 + len(line) > max_chars:
+                split_blocks.append(part)
+                part = line
+            else:
+                part = f"{part}\n{line}" if part else line
+        if part:
+            split_blocks.append(part)
+    blocks = split_blocks
+
+    pieces, cur_piece = [], ""
+    for block in blocks:
+        if cur_piece and len(cur_piece) + 2 + len(block) > max_chars:
+            pieces.append(cur_piece)
+            cur_piece = block
+        else:
+            cur_piece = f"{cur_piece}\n\n{block}" if cur_piece else block
+    if cur_piece.strip():
+        pieces.append(cur_piece)
+    return pieces
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:

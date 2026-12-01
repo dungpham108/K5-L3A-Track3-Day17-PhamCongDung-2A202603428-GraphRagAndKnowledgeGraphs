@@ -25,6 +25,7 @@ SKIP_RELATIONS = {"IN_SECTION", "NEXT", "MEMBER_OF"}   # structural: they connec
 HUB_DEGREE = 40                                        # do not expand *through* nodes busier than this
 MAX_FACTS = 40
 MAX_PAGES = 6
+FACT_RELATIONS = {"RELATED", "LINKS_TO", "MENTIONS"}   # non-llm edges worth showing as facts
 
 
 @lru_cache(maxsize=1)
@@ -44,8 +45,28 @@ def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
       2. the pages of the top-`k_pages` BM25 chunks for the question ("page:<slug>").
     """
     g = g or graph()
-    # Part 6 — TODO: label match in the question + BM25 page seeds
-    raise NotImplementedError("TODO(Part 6): label match in the question + BM25 page seeds")
+    by_label: dict[str, list[str]] = {}
+    for n, d in g.nodes(data=True):
+        if n.startswith("sym:") or n.startswith("ent:"):
+            key = canon(d.get("label", ""))
+            if key and (" " in key or "." in key or len(key) >= 4):   # short single words are noise
+                by_label.setdefault(key, []).append(n)
+    text = " " + canon(question.replace("()", "")) + " "
+    out: list[str] = []
+    for key in sorted(by_label, key=len, reverse=True):              # longest label first
+        m = re.search(rf"(?<![\w.]){re.escape(key)}(?![\w])", text)
+        if not m:
+            continue
+        out.extend(by_label[key])
+        # blank the matched span so "map" cannot match again inside an already-matched "map mode"
+        text = text[:m.start()] + " " * (m.end() - m.start()) + text[m.end():]
+    for hit in get_retriever().search(question, k_pages * 3):
+        node = f"page:{hit['slug']}"
+        if node in g and node not in out:
+            out.append(node)
+            if sum(o.startswith("page:") for o in out) >= k_pages:
+                break
+    return list(dict.fromkeys(out))
 
 
 # --------------------------------------------------------------------------- expand
@@ -55,8 +76,28 @@ def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
     A node with total degree > HUB_DEGREE may be reached but is not expanded further
     (seeds are always expanded). Returns (visited nodes, list of traversed edges as
     (u, v, data) tuples, each edge once)."""
-    # Part 6 — TODO: BFS over in+out edges with relation filter and hub cut-off
-    raise NotImplementedError("TODO(Part 6): BFS over in+out edges with relation filter and hub cut-off")
+    seeds_ = [s for s in dict.fromkeys(start) if s in g]
+    visited: set[str] = set(seeds_)
+    seen_edges: set[tuple] = set()
+    edges: list[tuple] = []
+    frontier = list(seeds_)
+    for _ in range(hops):
+        nxt = []
+        for n in frontier:
+            if n not in seeds_ and g.degree(n) > HUB_DEGREE:   # hub: reachable, but not a bridge
+                continue
+            for u, v, k, d in list(g.out_edges(n, keys=True, data=True)) + list(g.in_edges(n, keys=True, data=True)):
+                if d.get("relation") in SKIP_RELATIONS:
+                    continue
+                if (u, v, k) not in seen_edges:
+                    seen_edges.add((u, v, k))
+                    edges.append((u, v, d))
+                other = v if u == n else u
+                if other not in visited:
+                    visited.add(other)
+                    nxt.append(other)
+        frontier = nxt
+    return visited, edges
 
 
 # --------------------------------------------------------------------------- textualize
@@ -77,8 +118,50 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
       cite them, keep MAX_PAGES, and add the best BM25 chunk *from that page* for the question.
       Format passages as "[slug] text" so generate() can cite them.
     """
-    # Part 6 — TODO: rank + format facts, then attach one passage per top page
-    raise NotImplementedError("TODO(Part 6): rank + format facts, then attach one passage per top page")
+    q_tokens = set(tokenize(question))
+    keep = [(u, v, d) for u, v, d in edges
+            if d.get("layer") == "llm" or d.get("relation") in FACT_RELATIONS]
+    keep.sort(key=lambda e: -_edge_score(e[2], q_tokens, g, e[0], e[1]))
+    keep = keep[:MAX_FACTS]
+
+    def name(n: str) -> str:
+        return f"page {n[5:]}" if n.startswith("page:") else _label(g, n)
+
+    def cited(u: str, v: str, d: dict) -> list[str]:
+        """Page slugs a fact is about: its source page plus any page endpoints."""
+        out = [n[5:] for n in (u, v) if n.startswith("page:")]
+        if d.get("layer") == "llm" and d.get("source"):
+            out.insert(0, d["source"])
+        return list(dict.fromkeys(out))
+
+    fact_lines, cite_count = [], {}
+    for u, v, d in keep:
+        srcs = cited(u, v, d)
+        for s in srcs:
+            cite_count[s] = cite_count.get(s, 0) + 1
+        line = f"{name(u)} -[{d['relation']}]-> {name(v)}   [{', '.join(srcs) or d.get('source', '')}]"
+        if d.get("evidence"):
+            line += f' "{d["evidence"]}"'
+        fact_lines.append(line)
+
+    # passages: reached pages ranked by how many kept facts cite them (BM25 order breaks ties)
+    retriever = get_retriever()
+    scores = retriever.bm25.scores(tokenize(question))
+    best_chunk: dict[str, int] = {}
+    for i, c in enumerate(retriever.chunks):
+        j = best_chunk.get(c["slug"])
+        if j is None or scores[i] > scores[j]:
+            best_chunk[c["slug"]] = i
+    reached = [n[5:] for n in nodes if n.startswith("page:") and n[5:] in best_chunk]
+    reached.sort(key=lambda s: (-cite_count.get(s, 0), -scores[best_chunk[s]], s))
+    top_pages = reached[:MAX_PAGES]
+    passages = [f"[{s}] {retriever.chunks[best_chunk[s]]['text']}" for s in top_pages]
+
+    context = "Knowledge-graph facts (head -[RELATION]-> tail   [source pages] \"evidence\"):\n"
+    context += "\n".join(fact_lines) or "(none)"
+    context += "\n\nPassages:\n\n" + "\n\n".join(passages)
+    llm_sources = [d["source"] for _, _, d in keep if d.get("layer") == "llm" and d.get("source")]
+    return context, list(dict.fromkeys(top_pages + llm_sources))
 
 
 # --------------------------------------------------------------------------- answer

@@ -43,6 +43,7 @@ class Usage:
     output_tokens: int = 0
     cached_calls: int = 0
     seconds: float = 0.0
+    waited: float = 0.0      # time lost to failed attempts + backoff (rate limits); not model latency
     by_tier: dict = field(default_factory=lambda: {"strong": [0, 0], "fast": [0, 0]})
 
     def cost_usd(self) -> float:
@@ -76,6 +77,7 @@ def _merge(into: Usage, other: Usage) -> None:
     into.input_tokens += other.input_tokens
     into.output_tokens += other.output_tokens
     into.seconds += other.seconds
+    into.waited += other.waited
     for tier, (tin, tout) in other.by_tier.items():
         into.by_tier[tier][0] += tin
         into.by_tier[tier][1] += tout
@@ -174,7 +176,9 @@ def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str,
     client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
     resp = client.chat.completions.create(
         # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
-        model=model, max_completion_tokens=max_tokens,
+        # Same floor as _anthropic: thinking models (Gemini 2.5, o-series) spend part of the budget
+        # on reasoning, so a 300-token judge call could come back empty. The cache key is unchanged.
+        model=model, max_completion_tokens=max(max_tokens, THINKING_FLOOR),
         messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
     u = resp.usage
     return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
@@ -247,17 +251,20 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         return row["text"]
 
     fn = _PROVIDERS[provider]
-    t0 = time.time()
-    for attempt in range(4):
+    attempts = int(os.getenv("LLM_RETRIES", "8"))   # free tiers hit 429 (per-minute quota) / 503 (overload)
+    for attempt in range(attempts):
+        t0 = time.time()                             # latency = the successful attempt only, not backoff
         try:
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            if attempt == attempts - 1 or provider == "stub":
                 raise
-            wait = 2 ** attempt * 3
-            print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
+            hint = re.search(r"retry in ([\d.]+)s", str(exc))       # Gemini says how long to wait
+            wait = min(float(hint.group(1)) + 1, 90) if hint else min(2 ** attempt * 3, 60)
+            print(f"  [llm] {type(exc).__name__} ({str(exc)[:60]}) -> retry in {wait:.0f}s")
             time.sleep(wait)
+            u.waited += time.time() - t0
     sec = time.time() - t0
     u.seconds += sec
     u.calls += 1
